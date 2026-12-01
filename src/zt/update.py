@@ -221,7 +221,9 @@ def run_update(check_only=False):
         return True
 
     target = Path(archive).resolve()
-    asset_name = 'zt.pyz' if (os.name == 'nt' or target.suffix.lower() == '.pyz') else 'zt'
+    # Every release ships one universal zipapp asset named `zt`; Windows installs
+    # keep their local `zt.pyz` filename when `_replace_binary` swaps `target`.
+    asset_name = 'zt'
 
     sums_url = _asset_url(release, tag, 'SHA256SUMS')
     sums_text = _http_get_bytes(sums_url, timeout=30, max_bytes=64 * 1024).decode('utf-8', errors='replace')

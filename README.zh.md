@@ -177,7 +177,6 @@ ALL_PROXY=socks5h://kasm_user:<password>@<host>:16912 curl https://internal.corp
 
 ```sh
 make          # 构建可复现单文件 ./zt
-make zt.pyz   # 构建 Windows 版 ./zt.pyz（与 ./zt 逐字节一致）
 make lint     # 对 install.sh 及全部 overlay shell 脚本运行 shellcheck
 make test     # 构建 ./zt 并运行 shellcheck 与 python3 -W error 单元测试套件
 make clean    # 清理 ./zt、./zt.pyz 与 Python 字节码缓存

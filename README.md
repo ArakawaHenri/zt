@@ -177,7 +177,6 @@ Before any newly built image is promoted from its `-unverified` staging tag (and
 
 ```sh
 make          # build deterministic single-file ./zt
-make zt.pyz   # build Windows zipapp ./zt.pyz (identical bytes)
 make lint     # run shellcheck on install.sh and all overlay shell scripts
 make test     # build ./zt, run shellcheck + python3 -W error unit suite
 make clean    # remove ./zt, ./zt.pyz, and bytecode caches

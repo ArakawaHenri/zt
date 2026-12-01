@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 
 
 def default_wan():
@@ -47,38 +48,104 @@ def link_subnet(wan):
     return ''
 
 
-def probe_tcp(address, port, timeout=4.0):
+def _sockaddr(address, port, wan=''):
+    if ':' in address:
+        scope_id = (
+            socket.if_nametoindex(wan)
+            if (wan and address.lower().startswith('fe80:'))
+            else 0
+        )
+        return socket.AF_INET6, (address, port, 0, scope_id)
+    return socket.AF_INET, (address, port)
+
+
+def probe_tcp(address, port, timeout=4.0, wan=''):
     try:
-        socket.create_connection((address, port), timeout=timeout).close()
+        family, target = _sockaddr(address, port, wan)
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(target)
         return 'through'
     except OSError as error:
         return 'refused' if error.errno == errno.ECONNREFUSED else 'stopped'
 
 
-def probe_udp(address, port, timeout=2.0):
-    family = socket.AF_INET6 if ':' in address else socket.AF_INET
+def probe_udp(address, port, timeout=2.0, wan=''):
     try:
+        family, target = _sockaddr(address, port, wan)
         with socket.socket(family, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
-            sock.sendto(b'zt', (address, port))
+            sock.sendto(b'zt', target)
             return 'through' if sock.recvfrom(64)[0] == b'pong:zt' else 'stopped'
     except OSError:
         return 'stopped'
 
 
+def _wait_link_local_ready(wan, timeout=3.0):
+    """Wait briefly for peer container's own fe80:: address to finish IPv6 DAD."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        proc = subprocess.run(
+            ['ip', '-6', '-o', 'addr', 'show', 'dev', wan, 'scope', 'link'],
+            capture_output=True, text=True, check=False,
+        )
+        for line in proc.stdout.splitlines():
+            tokens = line.split()
+            if 'inet6' in tokens and 'tentative' not in tokens and 'dadfailed' not in tokens:
+                return
+        time.sleep(0.1)
+
+
 def cmd_probe(ipv4, ipv6, port):
+    wan = default_wan() or 'eth0'
+    if ipv6 and ipv6.lower().startswith('fe80:'):
+        _wait_link_local_ready(wan)
     questions = [
-        ('desktop over IPv4', probe_tcp, ipv4, 6901),
-        ('stand-in over IPv4', probe_tcp, ipv4, port),
-        ('stand-in UDP over IPv4', probe_udp, ipv4, port),
+        ('desktop over IPv4', probe_tcp, ipv4, 6901, ''),
+        ('stand-in over IPv4', probe_tcp, ipv4, port, ''),
+        ('stand-in UDP over IPv4', probe_udp, ipv4, port, ''),
     ]
     if ipv6:
-        questions.append(('stand-in over IPv6', probe_tcp, ipv6, port))
-        questions.append(('stand-in UDP over IPv6', probe_udp, ipv6, port))
+        questions.append(('stand-in over IPv6', probe_tcp, ipv6, port, wan))
+        questions.append(('stand-in UDP over IPv6', probe_udp, ipv6, port, wan))
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(questions)) as pool:
-        futs = [(label, pool.submit(fn, addr, to)) for label, fn, addr, to in questions]
+        futs = [
+            (label, pool.submit(fn, addr, to, wan=iface))
+            for label, fn, addr, to, iface in questions
+        ]
         answers = {label: fut.result() for label, fut in futs}
     print(json.dumps(answers, sort_keys=True))
+
+
+def cmd_guest_ipv6():
+    """Report the target container's real IPv6 address on $wan (global preferred, else link-local)."""
+    if not os.path.isdir('/proc/sys/net/ipv6'):
+        print('{}')
+        return
+    wan = default_wan() or 'eth0'
+    proc = subprocess.run(
+        ['ip', '-6', '-o', 'addr', 'show', 'dev', wan, 'up'],
+        capture_output=True, text=True, check=False,
+    )
+    global_pick = None
+    link_pick = None
+    for line in proc.stdout.splitlines():
+        tokens = line.split()
+        if 'inet6' not in tokens:
+            continue
+        if any(flag in tokens for flag in ('tentative', 'dadfailed', 'deprecated')):
+            continue
+        idx = tokens.index('inet6')
+        if idx + 1 >= len(tokens):
+            continue
+        cidr = tokens[idx + 1]
+        address = cidr.split('/', 1)[0]
+        scope = tokens[tokens.index('scope') + 1] if 'scope' in tokens and tokens.index('scope') + 1 < len(tokens) else ''
+        if scope == 'global' and global_pick is None:
+            global_pick = {'scope': 'global', 'address': address, 'cidr': cidr, 'wan': wan}
+        elif scope == 'link' and address.lower().startswith('fe80:') and link_pick is None:
+            link_pick = {'scope': 'link', 'address': address, 'cidr': cidr, 'wan': wan}
+    print(json.dumps(global_pick or link_pick or {}, sort_keys=True))
 
 
 def cmd_setup_ipv6(cidr):
@@ -126,6 +193,8 @@ def main():
     action = sys.argv[1]
     if action == 'probe':
         cmd_probe(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    elif action == 'guest-ipv6':
+        cmd_guest_ipv6()
     elif action == 'setup-ipv6':
         cmd_setup_ipv6(sys.argv[2])
     elif action == 'toggle':

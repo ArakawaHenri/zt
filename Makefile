@@ -29,9 +29,6 @@ all: zt
 zt: $(SRC) tools/mkzt.py $(OVERLAY)
 	python3 tools/mkzt.py -o zt
 
-zt.pyz: $(SRC) tools/mkzt.py $(OVERLAY)
-	python3 tools/mkzt.py -o zt.pyz
-
 PREFIX ?= /usr/local
 
 install: zt

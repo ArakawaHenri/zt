@@ -364,6 +364,14 @@ class Engine:
         if not self.is_running():
             die(f'{self.display_name} is not running; {self.start_hint}')
 
+    def host_forwarding_status(self):
+        """Return (ipv4_ok, ipv6_ok) host forwarding status; engines that do not rely on it return (True, True)."""
+        return True, True
+
+    def require_host_network(self):
+        """Fail fast before build/up/verify if host kernel networking blocks container egress."""
+        return None
+
     def resolved_caps(self, caps_override=None):
         caps = (setting('CAPS') if caps_override is None else caps_override) or self.default_caps
         if caps not in CAPABILITIES:
@@ -461,11 +469,50 @@ def _matches_profile(ref, labels, profile):
     return ref.startswith(f'localhost/zt-{profile}:')
 
 
+def macos_ip_forwarding():
+    """Return (ipv4_val, ipv6_val) from macOS sysctl, or (None, None) on non-macOS/error."""
+    if sys.platform != 'darwin':
+        return None, None
+    try:
+        proc = subprocess.run(
+            ['/usr/sbin/sysctl', '-n', 'net.inet.ip.forwarding', 'net.inet6.ip6.forwarding'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            errors='replace', check=False, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    v4 = lines[0] if len(lines) >= 1 else None
+    v6 = lines[1] if len(lines) >= 2 else None
+    return v4, v6
+
+
+MACOS_FORWARDING_FIX_HINT = (
+    'sudo sysctl -w net.inet.ip.forwarding=1 net.inet6.ip6.forwarding=1 '
+    '&& container system stop && container system start'
+)
+
+
 class AppleContainerEngine(Engine):
     cli = 'container'
     display_name = ENGINE_NAMES['container']
     start_hint = 'start it with: container system start'
     pass_hostname = False  # Apple Container uses --name as container hostname automatically.
+
+    def host_forwarding_status(self):
+        v4, v6 = macos_ip_forwarding()
+        return (v4 != '0'), (v6 != '0')
+
+    def require_host_network(self):
+        v4_ok, _ = self.host_forwarding_status()
+        if not v4_ok:
+            die(
+                'macOS IPv4 forwarding is disabled (net.inet.ip.forwarding=0), '
+                'so Apple Container VMs cannot reach the network; run:\n'
+                f'  {MACOS_FORWARDING_FIX_HINT}'
+            )
 
     def is_running(self):
         try:

@@ -10,7 +10,15 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 COPY ./blobs/kasmvncserver.deb /tmp/kasmvncserver.deb
 
-RUN apt-get update \
+RUN printf '%s\n' \
+        'Acquire::ForceIPv4 "true";' \
+        'Acquire::Retries "3";' \
+        'Acquire::http::Timeout "20";' \
+        'Acquire::https::Timeout "20";' \
+        'APT::Update::Error-Mode "any";' \
+        > /etc/apt/apt.conf.d/99-zt-apt \
+    && chmod 0644 /etc/apt/apt.conf.d/99-zt-apt \
+    && apt-get update \
     && ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime \
     && apt-get install -y --no-install-recommends \
         systemd systemd-sysv dbus dbus-x11 \
@@ -24,7 +32,7 @@ RUN apt-get update \
     && sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
     && locale-gen en_US.UTF-8 \
     && sed -i 's/NLIMC/NLMC/g' /etc/xdg/openbox/rc.xml \
-    && userdel -r ubuntu 2>/dev/null || true \
+    && if id -u ubuntu >/dev/null 2>&1; then userdel -r ubuntu; fi \
     && groupadd -g 1000 kasm-user \
     && useradd -m -u 1000 -g 1000 -G ssl-cert -s /bin/bash kasm-user
 

@@ -83,7 +83,7 @@ function Install-Zt {
         # 3. Resolve latest stable release (or ZT_VERSION).
         if ($requestedVersion) {
             $tag = if ($requestedVersion.StartsWith('v')) { $requestedVersion } else { "v$requestedVersion" }
-            $pyzUrl = "$downloadBase/$repo/releases/download/$tag/zt.pyz"
+            $binUrl = "$downloadBase/$repo/releases/download/$tag/zt"
             $sumsUrl = "$downloadBase/$repo/releases/download/$tag/SHA256SUMS"
         } else {
             Write-Host "Checking latest stable release for Windows ($arch)..."
@@ -92,20 +92,20 @@ function Install-Zt {
                 throw 'Latest GitHub release is not a stable release.'
             }
             $tag = [string]$release.tag_name
-            $pyzAsset = $release.assets | Where-Object { $_.name -eq 'zt.pyz' } | Select-Object -First 1
+            $binAsset = $release.assets | Where-Object { $_.name -eq 'zt' } | Select-Object -First 1
             $sumsAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
-            if (-not $tag -or -not $pyzAsset -or -not $sumsAsset) {
-                throw 'Release metadata is missing zt.pyz or SHA256SUMS assets.'
+            if (-not $tag -or -not $binAsset -or -not $sumsAsset) {
+                throw 'Release metadata is missing zt or SHA256SUMS assets.'
             }
-            $pyzUrl = [string]$pyzAsset.browser_download_url
+            $binUrl = [string]$binAsset.browser_download_url
             $sumsUrl = [string]$sumsAsset.browser_download_url
         }
 
-        # 4. Download zt.pyz and SHA256SUMS, then verify SHA256.
+        # 4. Download the universal zt zipapp and SHA256SUMS, verify SHA256, and install as zt.pyz.
         Write-Host "Downloading zt $tag (Windows/$arch, using $pythonDesc)..."
         $pyzTmp = Join-Path $tmpDir 'zt.pyz'
         $sumsTmp = Join-Path $tmpDir 'SHA256SUMS'
-        Invoke-WebRequest -Uri $pyzUrl -OutFile $pyzTmp -Headers $headers -UseBasicParsing
+        Invoke-WebRequest -Uri $binUrl -OutFile $pyzTmp -Headers $headers -UseBasicParsing
         Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsTmp -Headers $headers -UseBasicParsing
 
         $expected = $null
@@ -113,18 +113,18 @@ function Install-Zt {
             $parts = $line.Trim() -split '\s+'
             if ($parts.Length -ge 2) {
                 $fname = $parts[$parts.Length - 1].TrimStart('*', '.', '/')
-                if ($fname -eq 'zt.pyz') {
+                if ($fname -eq 'zt') {
                     $expected = $parts[0].ToLowerInvariant()
                     break
                 }
             }
         }
         if (-not $expected) {
-            throw 'SHA256SUMS does not contain an entry for zt.pyz.'
+            throw 'SHA256SUMS does not contain an entry for zt.'
         }
         $actual = (Get-FileHash -Path $pyzTmp -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -ne $expected) {
-            throw "SHA256 mismatch for zt.pyz (expected $expected, got $actual)."
+            throw "SHA256 mismatch for zt (expected $expected, got $actual)."
         }
 
         # 5. Install zt.pyz and ExecutionPolicy-independent zt.cmd launcher.

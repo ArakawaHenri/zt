@@ -193,6 +193,22 @@ def _derive_peer_ipv6(ipv6_cidr):
     return f'{candidate}/{net.prefixlen}'
 
 
+def _query_guest_ipv6(engine, name, probe_src):
+    """Read the target container's actual IPv6 address on $wan (global preferred, else link-local)."""
+    proc = engine.exec_capture(
+        name, 'root', ['/usr/bin/python3', '-', 'guest-ipv6'],
+        stdin=probe_src,
+    )
+    if proc.returncode != 0:
+        return {}
+    raw = proc.stdout.decode(errors='replace') if isinstance(proc.stdout, bytes) else (proc.stdout or '')
+    try:
+        data = json.loads(raw.strip())
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def host_only_holds(engine, name, net_mode=None, arch=None):
     """Measure peer-container isolation with positive and negative controls."""
     arch = arch or target_arch()
@@ -204,21 +220,28 @@ def host_only_holds(engine, name, net_mode=None, arch=None):
     except (KeyError, IndexError, TypeError):
         return 'the container has no address to probe', ''
 
-    ipv6_raw = str(network.get('ipv6Address', ''))
-    ipv6, peer_v6_cidr = '', ''
-    if ipv6_raw:
-        try:
-            ipv6 = ipv6_raw.split('/')[0]
-            cidr = ipv6_raw if '/' in ipv6_raw else f'{ipv6}/64'
-            peer_v6_cidr = _derive_peer_ipv6(cidr)
-        except ValueError:
-            ipv6, peer_v6_cidr = '', ''
+    other = f'{name}-from'
+    probe_src = guest_script('probe').encode('utf-8')
+    guest_v6 = _query_guest_ipv6(engine, name, probe_src)
+    ipv6, peer_v6_cidr, v6_scope = '', '', ''
+    if guest_v6.get('address'):
+        scope = str(guest_v6.get('scope') or '')
+        addr = str(guest_v6['address'])
+        cidr = str(guest_v6.get('cidr') or f'{addr}/64')
+        if scope == 'global':
+            try:
+                peer_v6_cidr = _derive_peer_ipv6(cidr)
+                ipv6, v6_scope = addr, 'global'
+            except ValueError:
+                ipv6, peer_v6_cidr = '', ''
+        elif scope == 'link' and not getattr(engine, 'is_rootless_podman', False):
+            # Link-local fe80:: is pure L2 on shared container bridges (e.g. vmnet
+            # when macOS ip6.forwarding=0) and needs no peer setup-ipv6 or RA.
+            ipv6, v6_scope = addr, 'link'
 
     questions = ['desktop over IPv4', 'stand-in over IPv4', 'stand-in UDP over IPv4'] + (
         ['stand-in over IPv6', 'stand-in UDP over IPv6'] if ipv6 else []
     )
-    other = f'{name}-from'
-    probe_src = guest_script('probe').encode('utf-8')
 
     def told(rounds):
         return [
@@ -288,9 +311,10 @@ def host_only_holds(engine, name, net_mode=None, arch=None):
         and by_question[0] == ['stopped'] * len(questions)
         and by_question[1] == ['through'] * len(questions)
     ):
+        v6_note = ' (IPv6 link-local)' if v6_scope == 'link' else ''
         return None, (
             f'from another container {", ".join(questions)} stopped, '
-            'each through with the rule out'
+            f'each through with the rule out{v6_note}'
         )
     return '; '.join(told(rounds)), ''
 
@@ -408,6 +432,16 @@ def mux_e2e_holds(engine, name, profile, tunnel_cls=HostMuxTunnel):
 
 
 def logs_tail(engine, name, lines=12):
+    out = []
+    failed = engine.exec_capture(
+        name, 'root',
+        ['systemctl', '--failed', '--no-legend', '--plain'],
+        timeout=15,
+    )
+    if failed.returncode == 0 and failed.stdout and failed.stdout.strip():
+        units = [line.split()[0] for line in failed.stdout.strip().splitlines() if line.split()]
+        if units:
+            out.append('failed units: ' + ', '.join(units))
     proc = engine.exec_capture(
         name, 'root',
         ['journalctl', '--boot', '--no-pager', '--quiet', '--lines', str(lines), '--output', 'cat'],
@@ -418,7 +452,8 @@ def logs_tail(engine, name, lines=12):
         if proc.returncode == 0 and proc.stdout and proc.stdout.strip()
         else engine.run_cli('logs', name, quiet=True, check=False).stdout
     )
-    return (text or '').strip().splitlines()[-lines:]
+    out.extend((text or '').strip().splitlines()[-lines:])
+    return out
 
 
 _IDENTITY_SNAPSHOT_CODE = (
@@ -655,6 +690,7 @@ def main(argv=None):
     arch = args.arch or target_arch()
     engine = make_engine()
     engine.require()
+    engine.require_host_network()
     total_failures = []
     for profile in resolve_targets(args.profile):
         if args.build:

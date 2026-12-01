@@ -49,7 +49,7 @@ from zt.config import (
     warn,
     write_setting,
 )
-from zt.engine import make_engine, named, resolve_engine
+from zt.engine import MACOS_FORWARDING_FIX_HINT, make_engine, named, resolve_engine
 from zt.spec import (
     ACCEPT_MODES,
     AUTH_USER,
@@ -277,6 +277,7 @@ def cmd_up(args):
     arch = target_arch()
     engine = make_engine()
     engine.require()
+    engine.require_host_network()
     mode = accept_mode()
     bind_host = bind_address(mode)
     net_mode = engine.net_mode_for(mode)
@@ -579,6 +580,26 @@ def _check_macos_cross_arch(arch, check):
         )
 
 
+def _check_macos_host_prechecks(engine, arch, check):
+    if engine.cli == 'container':
+        v4_ok, v6_ok = engine.host_forwarding_status()
+        check(
+            'ip forwarding (v4)',
+            v4_ok,
+            'enabled (net.inet.ip.forwarding=1)'
+            if v4_ok
+            else f'disabled (net.inet.ip.forwarding=0; run: {MACOS_FORWARDING_FIX_HINT})',
+        )
+        check(
+            'ip forwarding (v6)',
+            True,
+            'enabled (net.inet6.ip6.forwarding=1)'
+            if v6_ok
+            else 'disabled (net.inet6.ip6.forwarding=0; IPv6 ULA SLAAC inactive, link-local still isolated)',
+        )
+    _check_macos_cross_arch(arch, check)
+
+
 def cmd_doctor(args):
     arch = target_arch()
     engine = make_engine()
@@ -638,7 +659,7 @@ def cmd_doctor(args):
     if sys.platform.startswith('linux'):
         _check_linux_host_prechecks(engine, arch, check)
     elif sys.platform == 'darwin':
-        _check_macos_cross_arch(arch, check)
+        _check_macos_host_prechecks(engine, arch, check)
 
     if getattr(engine, 'is_rootless_podman', False):
         check('capabilities', True, 'privileged (confined by rootless Podman user namespace)')

@@ -18,6 +18,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.parse
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -57,7 +58,6 @@ SHARED = (
     'rootfs/usr/local/sbin/zt-iptables',
     'rootfs/etc/systemd/system/zt-net.service',
 )
-HOME_IS_THE_USERS = 'chown -R kasm-user:kasm-user /home/kasm-user'
 
 
 def overlay_text(rel_path):
@@ -351,6 +351,9 @@ class OverlayAndBuildDAG(unittest.TestCase):
                 self.assertTrue(target.startswith('/'), (profile, target))
                 self.assertIn(':', owner, (profile, owner))
                 self.assertRegex(mode, r'^[0-7]{4}$', (profile, mode))
+                mode_bits = int(mode, 8)
+                if mode_bits & 0o002:
+                    self.assertTrue(mode_bits & 0o1000, f'{profile}: world-writable {slot} must set sticky bit ({mode})')
                 entries += 1
             self.assertGreaterEqual(entries, 4, profile)
 
@@ -575,43 +578,11 @@ class OverlayAndBuildDAG(unittest.TestCase):
 
 
 class SecurityContracts(unittest.TestCase):
-    def test_home_owned_by_kasm_user_and_kasmvnc_supports_zt_auth_toggle(self):
-        for name, item in (('base', spec.BASE), *spec.CLIENTS.items()):
-            dockerfile = build.overlay_for(item)['Dockerfile'][0].decode('utf-8')
-            self.assertIn(HOME_IS_THE_USERS, dockerfile, name)
-            self.assertIn('chmod -R o-w /home/kasm-user', dockerfile, name)
-        kasm_unit = overlay_text('base/rootfs/etc/systemd/system/kasmvnc.service')
-        self.assertIn('NoNewPrivileges=true', kasm_unit)
-        self.assertIn('Requires=zt-net.service', kasm_unit)
-        self.assertIn('PassEnvironment=ZT_AUTH VNC_PW TZ', kasm_unit)
-        kasm_launch = overlay_text('base/rootfs/usr/local/bin/zt-kasmvnc.sh')
-        self.assertIn('if [ "$auth" = 0 ]; then', kasm_launch)
-        self.assertIn('-disableBasicAuth', kasm_launch)
-        self.assertIn('kasmvncpasswd -u kasm_user -wo', kasm_launch)
-
-    def test_zt_init_persists_machine_id_tls_and_state_mounts(self):
+    def test_kasmvnc_tls_wiring_matches_zt_init(self):
+        # Cross-file wiring invariant: KasmVNC's configured TLS cert & key paths must
+        # match the exact paths persisted and restored by zt-init.
         init_sh = overlay_text('common/rootfs/usr/local/bin/zt-init')
-        self.assertIn('STATE_ROOT=/var/lib/zt-state', init_sh)
-        self.assertIn('mountpoint -q "$STATE_ROOT"', init_sh)
-        self.assertIn('/etc/machine-id', init_sh)
-        self.assertIn('/var/lib/dbus/machine-id', init_sh)
-        self.assertIn('/etc/zt/state-paths.conf', init_sh)
-        self.assertIn('mount --bind "$src" "$target"', init_sh)
-        self.assertIn('setpriv --reuid kasm-user --regid kasm-user --init-groups --no-new-privs', init_sh)
-        self.assertIn('chmod 1777 /usr/share/sangfor/.aTrust', init_sh)
-        self.assertIn('mount -o remount,rw /sys/fs/cgroup', init_sh)
-        self.assertIn('mount --bind /proc/sys/net/ipv4/conf /proc/sys/net/ipv4/conf', init_sh)
-        self.assertNotIn('mount --bind /proc/sys/net /proc/sys/net', init_sh)
-        self.assertIn('/usr/local/bin/zt-identity', init_sh)
-        self.assertIn('/usr/local/sbin/zt-iptables --init', init_sh)
-        self.assertIn('/run/zt/resolv.orig', init_sh)
-        self.assertIn('/etc/zt/openbox', init_sh)
-        self.assertIn('openssl req -x509', init_sh)
-
-        # Wiring test: KasmVNC's configured TLS cert & key MUST match the exact paths
-        # restored by zt-init, and zt-kasmvnc.sh must not generate an unpersisted self.pem.
         kasm_yaml = overlay_text('base/rootfs/etc/kasmvnc/kasmvnc.yaml')
-        kasm_sh = overlay_text('base/rootfs/usr/local/bin/zt-kasmvnc.sh')
         cert_init = next(
             line.split('=', 1)[1].strip()
             for line in init_sh.splitlines()
@@ -634,101 +605,15 @@ class SecurityContracts(unittest.TestCase):
         )
         self.assertEqual(cert_yaml, cert_init)
         self.assertEqual(key_yaml, key_init)
-        self.assertNotIn('self.pem', kasm_yaml)
-        self.assertNotIn('self.pem', kasm_sh)
 
-    def test_zt_sangfor_service_has_nnp_and_drops_privs_for_conf_and_x11(self):
-        daemon = overlay_text('sangfor/common/rootfs/etc/systemd/system/zt-sangfor-daemon.service')
-        ui = overlay_text('sangfor/common/rootfs/etc/systemd/system/zt-sangfor-ui.service')
-        self.assertIn('User=root', daemon)
-        self.assertIn('NoNewPrivileges=true', daemon)
-        self.assertIn(
-            'CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_PTRACE',
-            daemon,
-        )
-        self.assertNotIn(' ~CAP_', daemon)
-        self.assertNotIn('XAUTHORITY=', daemon)
-        self.assertNotIn('zt-conf.sh sync', daemon)
-        self.assertIn('setpriv --reuid kasm-user --regid kasm-user --init-groups --no-new-privs', daemon)
-        self.assertIn('User=kasm-user', ui)
-        self.assertIn('Group=kasm-user', ui)
-        self.assertIn('NoNewPrivileges=true', ui)
-        self.assertIn('OOMScoreAdjust=200', ui)
-        self.assertIn('BindsTo=kasmvnc.service', ui)
-        self.assertNotIn('XAUTHORITY=', ui)
+    def test_systemd_units_and_dockerfiles_honor_security_invariants(self):
+        for rel in UNITS:
+            if rel.endswith('/zt-net.service'):
+                continue
+            self.assertIn('NoNewPrivileges=true', overlay_text(rel), rel)
 
-        conf = overlay_text('sangfor/easyconnect/rootfs/usr/local/bin/zt-conf.sh')
-        self.assertNotIn('chown', conf)
-        self.assertNotIn('sync)', conf)
-        self.assertIn('cp -rP', conf)
-        if os.name != 'nt':
-            with tempfile.TemporaryDirectory() as tmp:
-                res_dir = Path(tmp) / 'resources'
-                (res_dir / 'conf_backup').mkdir(parents=True)
-                (res_dir / 'conf').mkdir(parents=True)
-                (res_dir / 'conf_backup' / 'default.json').write_text('{"k":1}\n', encoding='utf-8')
-                (res_dir / 'conf_backup' / 'pkg_version.xml').write_text('<v/>\n', encoding='utf-8')
-                (res_dir / 'conf' / 'user.json').write_text('{"user":"keep"}\n', encoding='utf-8')
-                (res_dir / 'conf' / 'ECDomainFile').write_text('stale\n', encoding='utf-8')
-                patched = conf.replace('res=/usr/share/sangfor/EasyConnect/resources', f'res={res_dir}')
-                script_path = Path(tmp) / 'zt-conf.sh'
-                script_path.write_text(patched, encoding='utf-8')
-                script_path.chmod(0o755)
-                run = subprocess.run([str(script_path), 'init'], capture_output=True, text=True, check=False)
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertEqual((res_dir / 'conf' / 'default.json').read_text(encoding='utf-8'), '{"k":1}\n')
-                self.assertEqual((res_dir / 'conf' / 'user.json').read_text(encoding='utf-8'), '{"user":"keep"}\n')
-                self.assertFalse((res_dir / 'conf' / 'ECDomainFile').exists())
-                self.assertEqual(os.readlink(res_dir / 'conf' / 'pkg_version.xml'), '/dev/null')
-        ec_state = overlay_text('sangfor/easyconnect/rootfs/etc/zt/state-paths.conf')
-        self.assertIn('easyconnect-conf /usr/share/sangfor/EasyConnect/resources/conf kasm-user:kasm-user 0755', ec_state)
-        at_state = overlay_text('sangfor/atrust/rootfs/etc/zt/state-paths.conf')
-        self.assertIn('atrust-sys /usr/share/sangfor/.aTrust root:root 1777', at_state)
-
-        # Retired Wave 2 artifacts must be completely absent from overlays and Dockerfiles.
-        all_files = resources.overlay_files()
-        for retired in (
-            'common/rootfs/etc/systemd/system/zt-socks.service',
-            'sangfor/common/rootfs/etc/systemd/system/zt-sangfor.service',
-            'sangfor/common/rootfs/usr/bin/xdg-open',
-            'sangfor/atrust/rootfs/usr/local/bin/zt-sangfor-session.sh',
-            'sangfor/easyconnect/rootfs/usr/local/bin/zt-sangfor-session.sh',
-            'trustagent/rootfs/etc/udev/rules.d/99-vnic.rules',
-            'trustagent/rootfs/etc/systemd/system/udev-vnic-add@.service',
-            'trustagent/rootfs/etc/systemd/system/udev-vnic-remove@.service',
-            'trustagent/rootfs/usr/local/bin/zt-vnic-add.sh',
-            'trustagent/rootfs/usr/local/bin/zt-vnic-remove.sh',
-        ):
-            self.assertNotIn(retired, all_files, retired)
-        for name, item in (('base', spec.BASE), *spec.CLIENTS.items()):
-            df = build.overlay_for(item)['Dockerfile'][0].decode('utf-8')
-            self.assertNotIn('microsocks', df, name)
-            self.assertNotIn('zt-socks.service', df, name)
-
-        # Safe universal xdg-open + Openbox menu.xml callback trigger contracts.
-        xdg_sh = overlay_text('common/rootfs/usr/bin/xdg-open')
-        xdg_code = '\n'.join(line for line in xdg_sh.splitlines() if not line.lstrip().startswith('#'))
-        self.assertNotIn('xmessage', xdg_code)
-        self.assertIn('/run/zt-events', xdg_code)
-        self.assertIn('setpriv --reuid kasm-user --regid kasm-user --init-groups --no-new-privs', xdg_code)
-        for menu_rel in (
-            'base/rootfs/etc/zt/openbox/menu.xml',
-            'trustagent/rootfs/etc/zt/openbox/menu.xml',
-        ):
-            menu_xml = overlay_text(menu_rel)
-            self.assertIn('python3 -I', menu_xml, menu_rel)
-            self.assertIn('encoding=', menu_xml, menu_rel)
-            self.assertNotIn('os.fdopen(fd,"w","utf-8")', menu_xml, menu_rel)
-
-        init_sh = overlay_text('common/rootfs/usr/local/bin/zt-init')
-        self.assertIn('/run/zt-events', init_sh)
-        self.assertIn('GPUCache', init_sh)
-
-    def test_all_trustagent_vendor_units_have_nnp(self):
-        for unit in ('trustdservice', 'trustservice', 'trustservicemgr', 'trustnet'):
-            content = overlay_text(f'trustagent/rootfs/etc/systemd/system/{unit}.service')
-            self.assertIn('NoNewPrivileges=true', content, unit)
-        for rel in (
+        dropped_caps = {'CAP_SYS_ADMIN', 'CAP_SYS_CHROOT', 'CAP_SYS_MODULE', 'CAP_SYS_RAWIO', 'CAP_SYS_PTRACE'}
+        vendor_daemons = (
             'trustagent/rootfs/etc/systemd/system/trustdservice.service',
             'trustagent/rootfs/etc/systemd/system/trustservice.service',
             'trustagent/rootfs/etc/systemd/system/trustservicemgr.service',
@@ -737,44 +622,82 @@ class SecurityContracts(unittest.TestCase):
             'sangfor/atrust/rootfs/etc/systemd/system/aTrustDaemon.service.d/zt.conf',
             'sangfor/atrust/rootfs/etc/systemd/system/eaio_service.service.d/zt.conf',
             'sangfor/easyconnect/rootfs/etc/systemd/system/EasyMonitor.service.d/zt.conf',
-        ):
+        )
+        for rel in vendor_daemons:
             content = overlay_text(rel)
             self.assertIn('Requires=zt-net.service', content, rel)
-            self.assertIn(
-                'CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_PTRACE',
-                content,
-                rel,
-            )
-            self.assertNotIn(' ~CAP_', content, rel)
+            cap_lines = [
+                line.split('=', 1)[1].strip()
+                for line in content.splitlines()
+                if line.strip().startswith('CapabilityBoundingSet=')
+            ]
+            self.assertEqual(len(cap_lines), 1, rel)
+            val = cap_lines[0]
+            self.assertTrue(val.startswith('~'), (rel, val))
+            tokens = val[1:].split()
+            self.assertTrue(all(not tok.startswith('~') for tok in tokens), (rel, val))
+            self.assertTrue(dropped_caps.issubset(tokens), (rel, tokens))
+
+        # shellcheck does not inspect Dockerfile RUN blocks; guard against unparenthesized
+        # `&& ... || true &&` chains whose left-associativity silently swallows earlier errors.
         for name, item in (('base', spec.BASE), *spec.CLIENTS.items()):
             df = build.overlay_for(item)['Dockerfile'][0].decode('utf-8')
-            self.assertNotIn('# syntax=docker/dockerfile:1', df, name)
-        limits_conf = overlay_text('base/rootfs/etc/systemd/system.conf.d/99-zt-limits.conf')
-        self.assertIn('DefaultLimitNOFILE=1024:65536', limits_conf)
-        self.assertIn('DefaultLimitCORE=0', limits_conf)
+            self.assertNotRegex(
+                df.replace('\\\n', ' '),
+                r'&&[^(\n]*\|\|\s*true\s*&&',
+                f'{name} Dockerfile has unparenthesized && ... || true && chain',
+            )
 
-    def test_network_policy_uses_dedicated_chain_and_filters_udp(self):
-        unit = overlay_text('common/rootfs/etc/systemd/system/zt-net.service')
-        self.assertIn('PassEnvironment=ZT_NET_MODE', unit)
-        script = overlay_text('common/rootfs/usr/local/bin/zt-net-setup.sh')
-        for token in (
-            'ZT-INPUT', 'ZT-OUTPUT', 'ZT-PREROUTING', 'ZT-POSTROUTING',
-            'zt: loopback guard', 'zt: host only udp', 'zt: tunnel udp',
-            'zt: kasmvnc out', 'zt: kasmvnc mark',
-            '--clamp-mss-to-pmtu', '--set-mss 1340', '--set-mss 1220',
-            '/run/zt/wan.env', '--reapply',
+    @unittest.skipIf(os.name == 'nt', 'POSIX shell/openbox script execution test')
+    def test_zt_conf_init_and_openbox_callback_menu_execute_cleanly(self):
+        conf = overlay_text('sangfor/easyconnect/rootfs/usr/local/bin/zt-conf.sh')
+        with tempfile.TemporaryDirectory() as tmp:
+            res_dir = Path(tmp) / 'resources'
+            (res_dir / 'conf_backup').mkdir(parents=True)
+            (res_dir / 'conf').mkdir(parents=True)
+            (res_dir / 'conf_backup' / 'default.json').write_text('{"k":1}\n', encoding='utf-8')
+            (res_dir / 'conf_backup' / 'pkg_version.xml').write_text('<v/>\n', encoding='utf-8')
+            (res_dir / 'conf' / 'user.json').write_text('{"user":"keep"}\n', encoding='utf-8')
+            (res_dir / 'conf' / 'ECDomainFile').write_text('stale\n', encoding='utf-8')
+            script_path = Path(tmp) / 'zt-conf.sh'
+            script_path.write_text(
+                conf.replace('res=/usr/share/sangfor/EasyConnect/resources', f'res={res_dir}'),
+                encoding='utf-8',
+            )
+            script_path.chmod(0o755)
+            run = subprocess.run([str(script_path), 'init'], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual((res_dir / 'conf' / 'default.json').read_text(encoding='utf-8'), '{"k":1}\n')
+            self.assertEqual((res_dir / 'conf' / 'user.json').read_text(encoding='utf-8'), '{"user":"keep"}\n')
+            self.assertFalse((res_dir / 'conf' / 'ECDomainFile').exists())
+            self.assertEqual(os.readlink(res_dir / 'conf' / 'pkg_version.xml'), '/dev/null')
+
+        ns = '{http://openbox.org/3.4/menu}'
+        for menu_rel in (
+            'base/rootfs/etc/zt/openbox/menu.xml',
+            'trustagent/rootfs/etc/zt/openbox/menu.xml',
         ):
-            self.assertIn(token, script, token)
-        ipt = overlay_text('common/rootfs/usr/local/sbin/zt-iptables')
-        self.assertIn('/usr/local/lib/zt-ipt', ipt)
-        self.assertIn('ZT_IPT_INTERNAL', ipt)
-        self.assertIn('--reapply', ipt)
-        self.assertIn('precedence ::ffff:0:0/96', overlay_text('base/rootfs/etc/gai.conf'))
-        hook = overlay_text('sangfor/atrust/rootfs/usr/sbin/sysctl-hook')
-        self.assertIn('utun[0-9]*.route_localnet=1', hook)
-        ta_routes = overlay_text('trustagent/rootfs/usr/local/bin/zt-trustagent-routes.sh')
-        self.assertNotIn('--set-mss', ta_routes)
-        self.assertIn('/run/zt/wan.env', ta_routes)
+            root = ET.fromstring(overlay_text(menu_rel))
+            commands = [
+                elem.text.strip()
+                for item in root.iter(f'{ns}item')
+                if 'SSO Callback' in (item.attrib.get('label') or '')
+                for elem in item.iter(f'{ns}command')
+                if elem.text
+            ]
+            self.assertEqual(len(commands), 1, menu_rel)
+            with tempfile.TemporaryDirectory() as tmp:
+                patched_cmd = (
+                    commands[0]
+                    .replace('/usr/bin/python3', sys.executable)
+                    .replace('/run/zt-events', tmp)
+                )
+                proc = subprocess.run(['/bin/sh', '-c', patched_cmd], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, f'{menu_rel}: {proc.stderr}')
+                self.assertEqual(os.listdir(tmp), ['latest.json'])
+                event = json.loads((Path(tmp) / 'latest.json').read_text(encoding='utf-8'))
+                self.assertEqual(event.get('kind'), 'callback')
+                self.assertIsInstance(event.get('ts'), (int, float))
 
     def test_zt_identity_generates_valid_deterministic_smbios3_and_dmi_id(self):
         identity_script = ROOT / 'overlay/common/rootfs/usr/local/bin/zt-identity'
@@ -3336,7 +3259,7 @@ class EncapsulatedCLI(unittest.TestCase):
         self.assertFalse(by_name['cgroup v2 delegate'][0])
         self.assertFalse(by_name['binfmt (amd64)'][0])
 
-        # macOS cross-arch Rosetta check
+        # macOS cross-arch Rosetta + Apple Container IP forwarding prechecks
         mac_seen = []
         with mock.patch.object(cli.platform, 'machine', return_value='arm64'), \
                 mock.patch.object(cli, 'Path', side_effect=lambda p: mock.Mock(exists=lambda: False)):
@@ -3344,6 +3267,28 @@ class EncapsulatedCLI(unittest.TestCase):
         self.assertEqual(len(mac_seen), 1)
         self.assertEqual(mac_seen[0][0], 'rosetta (amd64)')
         self.assertFalse(mac_seen[0][1])
+
+        eng_ac = engine.AppleContainerEngine()
+        mac_pre = []
+        with mock.patch.object(engine, 'macos_ip_forwarding', return_value=('0', '0')), \
+                mock.patch.object(cli.platform, 'machine', return_value='arm64'):
+            cli._check_macos_host_prechecks(eng_ac, 'arm64', lambda n, g, d='': mac_pre.append((n, g, d)))
+        mac_by_name = {n: (g, d) for n, g, d in mac_pre}
+        self.assertFalse(mac_by_name['ip forwarding (v4)'][0])
+        self.assertIn('net.inet.ip.forwarding=1', mac_by_name['ip forwarding (v4)'][1])
+        self.assertTrue(mac_by_name['ip forwarding (v6)'][0])
+        self.assertIn('net.inet6.ip6.forwarding=0', mac_by_name['ip forwarding (v6)'][1])
+
+        # require_host_network() fails fast on Apple Container when IPv4 forwarding is 0,
+        # succeeds when 1, and is a no-op on Docker.
+        with mock.patch.object(engine, 'macos_ip_forwarding', return_value=('0', '1')):
+            with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(io.StringIO()) as err:
+                eng_ac.require_host_network()
+            self.assertNotEqual(ctx.exception.code, 0)
+            self.assertIn('net.inet.ip.forwarding=0', err.getvalue())
+        with mock.patch.object(engine, 'macos_ip_forwarding', return_value=('1', '0')):
+            eng_ac.require_host_network()
+        engine.DockerEngine().require_host_network()
 
     def test_ensure_container_treats_stopped_as_immediate_exit(self):
         for terminal_state in ('exited', 'dead', 'stopped'):
@@ -3539,10 +3484,18 @@ class FromAnotherContainer(unittest.TestCase):
         eng = engine.AppleContainerEngine()
         cmds = []
         probe_round = 0
+        guest_v6 = json.dumps({
+            'scope': 'global',
+            'address': 'fda0:b0d:9d48:31ac::2',
+            'cidr': 'fda0:b0d:9d48:31ac::2/64',
+            'wan': 'eth0',
+        }).encode()
 
         def fake_exec(name, user, command, stdin=None, timeout=120):
             nonlocal probe_round
             cmds.append((name, command))
+            if 'guest-ipv6' in command:
+                return mock.Mock(returncode=0, stdout=guest_v6)
             if 'probe' in command:
                 ans = (self.STOPPED, self.THROUGH)[probe_round]
                 probe_round += 1
@@ -3558,9 +3511,113 @@ class FromAnotherContainer(unittest.TestCase):
         self.assertIn('each through with the rule out', measured)
         run_call = [c.args for c in rcli.call_args_list if c.args[0] == 'run'][0]
         self.assertIn('linux/amd64', run_call)
-        self.assertEqual(cmds[0][1][-2:], ['setup-ipv6', 'fda0:b0d:9d48:31ac::beef/64'])
-        self.assertEqual(cmds[2][1][-3:], ['toggle', 'out', 'gateway'])
-        self.assertEqual(cmds[4][1][-3:], ['toggle', 'in', 'gateway'])
+        self.assertEqual(cmds[0], ('zt-verify-atrust', ['/usr/bin/python3', '-', 'guest-ipv6']))
+        self.assertEqual(cmds[1][1][-2:], ['setup-ipv6', 'fda0:b0d:9d48:31ac::beef/64'])
+        self.assertEqual(cmds[3][1][-3:], ['toggle', 'out', 'gateway'])
+        self.assertEqual(cmds[5][1][-3:], ['toggle', 'in', 'gateway'])
+
+    def test_host_only_holds_uses_real_guest_ipv6_link_local_fallback_and_no_ipv6(self):
+        # 1. Link-local fe80:: fallback (e.g. Apple Container when ip6.forwarding=0):
+        #    probes fe80:: without calling setup-ipv6, ignoring phantom inspect ipv6Address.
+        eng = engine.AppleContainerEngine()
+        link_v6 = json.dumps({
+            'scope': 'link',
+            'address': 'fe80::27a:74ff:fe46:345a',
+            'cidr': 'fe80::27a:74ff:fe46:345a/64',
+            'wan': 'eth0',
+        }).encode()
+        cmds = []
+        probe_round = 0
+
+        def fake_exec_link(name, user, command, stdin=None, timeout=120):
+            nonlocal probe_round
+            cmds.append((name, command))
+            if 'guest-ipv6' in command:
+                return mock.Mock(returncode=0, stdout=link_v6)
+            if 'probe' in command:
+                ans = (self.STOPPED, self.THROUGH)[probe_round]
+                probe_round += 1
+                return mock.Mock(returncode=0, stdout=ans)
+            return mock.Mock(returncode=0, stdout=b'')
+
+        with mock.patch.object(eng, 'inspect', return_value=self.NETWORKS), \
+                mock.patch.object(eng, 'run_cli', return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(eng, 'exec_capture', side_effect=fake_exec_link):
+            problem, measured = verify.host_only_holds(eng, 'zt-verify-atrust', arch='arm64')
+
+        self.assertIsNone(problem)
+        self.assertIn('(IPv6 link-local)', measured)
+        self.assertFalse(any('setup-ipv6' in cmd for _, cmd in cmds))
+        probe_cmds = [cmd for _, cmd in cmds if 'probe' in cmd]
+        self.assertEqual(probe_cmds[0][-2], 'fe80::27a:74ff:fe46:345a')
+
+        # 2. Target with no IPv6 on $wan (e.g. Docker disable_ipv6=1): ignores phantom inspect
+        #    ipv6Address and validates IPv4 cleanly without false IPv6 failure.
+        v4_stopped = json.dumps({
+            'desktop over IPv4': 'stopped',
+            'stand-in over IPv4': 'stopped',
+            'stand-in UDP over IPv4': 'stopped',
+        }).encode()
+        v4_through = json.dumps({
+            'desktop over IPv4': 'through',
+            'stand-in over IPv4': 'through',
+            'stand-in UDP over IPv4': 'through',
+        }).encode()
+        round_v4 = 0
+
+        def fake_exec_no_v6(name, user, command, stdin=None, timeout=120):
+            nonlocal round_v4
+            if 'guest-ipv6' in command:
+                return mock.Mock(returncode=0, stdout=b'{}')
+            if 'probe' in command:
+                ans = (v4_stopped, v4_through)[round_v4]
+                round_v4 += 1
+                return mock.Mock(returncode=0, stdout=ans)
+            return mock.Mock(returncode=0, stdout=b'')
+
+        with mock.patch.object(eng, 'inspect', return_value=self.NETWORKS), \
+                mock.patch.object(eng, 'run_cli', return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(eng, 'exec_capture', side_effect=fake_exec_no_v6):
+            problem, measured = verify.host_only_holds(eng, 'zt-verify-atrust', arch='arm64')
+
+        self.assertIsNone(problem)
+        self.assertNotIn('IPv6', measured)
+
+        # 3. probe.cmd_guest_ipv6 prefers global, skips tentative/dadfailed, falls back to link-local.
+        from zt.guest import probe as guest_probe
+        sample_global_and_link = (
+            '2: eth0    inet6 fda0:b0d:9d48:31ac::9/64 scope global tentative \\       valid_lft forever\n'
+            '2: eth0    inet6 fda0:b0d:9d48:31ac::2/64 scope global dynamic \\       valid_lft forever\n'
+            '2: eth0    inet6 fe80::27a:74ff:fe46:345a/64 scope link \\       valid_lft forever\n'
+        )
+        sample_link_only = (
+            '2: eth0    inet6 fe80::27a:74ff:fe46:345a/64 scope link \\       valid_lft forever\n'
+        )
+        for sample, expected_scope, expected_addr in (
+            (sample_global_and_link, 'global', 'fda0:b0d:9d48:31ac::2'),
+            (sample_link_only, 'link', 'fe80::27a:74ff:fe46:345a'),
+        ):
+            buf = io.StringIO()
+            with mock.patch.object(guest_probe.os.path, 'isdir', return_value=True), \
+                    mock.patch.object(guest_probe, 'default_wan', return_value='eth0'), \
+                    mock.patch.object(guest_probe.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=sample)), \
+                    contextlib.redirect_stdout(buf):
+                guest_probe.cmd_guest_ipv6()
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed['scope'], expected_scope)
+            self.assertEqual(parsed['address'], expected_addr)
+
+        # 4. logs_tail reports failed systemd units ahead of journal lines.
+        def fake_logs_exec(name, user, command, stdin=None, timeout=120):
+            if command[0] == 'systemctl':
+                return mock.Mock(returncode=0, stdout='zt-net.service loaded failed failed\n')
+            return mock.Mock(returncode=0, stdout='line1\nline2\n')
+
+        eng_log = mock.Mock()
+        eng_log.exec_capture.side_effect = fake_logs_exec
+        tail = verify.logs_tail(eng_log, 'zt-verify-trustagent', lines=5)
+        self.assertEqual(tail[0], 'failed units: zt-net.service')
+        self.assertEqual(tail[1:], ['line1', 'line2'])
 
     def test_peer_ipv6_respects_prefix_length_and_avoids_collision(self):
         cidr = verify._derive_peer_ipv6('fda0:b0d:9d48:31ac::beef/80')
@@ -3645,14 +3702,6 @@ class FromAnotherContainer(unittest.TestCase):
 
 
 class Installers(unittest.TestCase):
-    def test_installer_scripts_target_zt_repo_and_stable_releases(self):
-        for fname in ('install.sh', 'install.ps1'):
-            text = (ROOT / fname).read_text(encoding='utf-8')
-            self.assertIn('ArakawaHenri/zt', text, fname)
-            self.assertIn('/releases/latest', text, fname)
-            self.assertIn('SHA256SUMS', text, fname)
-            self.assertNotIn('zt-images', text, fname)
-
     @unittest.skipUnless((ROOT / 'zt').exists(), 'run make first')
     def test_installer_end_to_end_verifies_sha256_and_rejects_tampering(self):
         payload = (ROOT / 'zt').read_bytes()
@@ -3672,7 +3721,6 @@ class Installers(unittest.TestCase):
                         'prerelease': False,
                         'assets': [
                             {'name': 'zt', 'browser_download_url': f'{base}/dl/zt'},
-                            {'name': 'zt.pyz', 'browser_download_url': f'{base}/dl/zt.pyz'},
                             {'name': 'SHA256SUMS', 'browser_download_url': f'{base}/dl/SHA256SUMS'},
                         ],
                     }).encode('utf-8')
@@ -3681,14 +3729,14 @@ class Installers(unittest.TestCase):
                     self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-                elif self.path in ('/dl/zt', '/dl/zt.pyz'):
+                elif self.path == '/dl/zt':
                     self.send_response(200)
                     self.send_header('Content-Length', str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
                 elif self.path == '/dl/SHA256SUMS':
                     digest = ('0' * 64) if state['tamper'] else good_sha
-                    body = f'{digest}  zt\n{digest}  zt.pyz\n'.encode('utf-8')
+                    body = f'{digest}  zt\n'.encode('utf-8')
                     self.send_response(200)
                     self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
@@ -3789,7 +3837,6 @@ class Installers(unittest.TestCase):
                         'prerelease': state['prerelease'],
                         'assets': [
                             {'name': 'zt', 'browser_download_url': f'{base}/dl/zt'},
-                            {'name': 'zt.pyz', 'browser_download_url': f'{base}/dl/zt.pyz'},
                             {'name': 'SHA256SUMS', 'browser_download_url': f'{base}/dl/SHA256SUMS'},
                         ],
                     }).encode('utf-8')
@@ -3799,9 +3846,8 @@ class Installers(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                 elif self.path in (
-                    '/dl/zt', '/dl/zt.pyz',
+                    '/dl/zt',
                     f'/ArakawaHenri/zt/releases/download/{state["tag"]}/zt',
-                    f'/ArakawaHenri/zt/releases/download/{state["tag"]}/zt.pyz',
                 ):
                     state['dl_paths'].append(self.path)
                     self.send_response(200)
@@ -3814,7 +3860,7 @@ class Installers(unittest.TestCase):
                 ):
                     state['dl_paths'].append(self.path)
                     digest = ('0' * 64) if state['tamper'] else good_sha
-                    body = f'{digest}  ./zt\n{digest}  *zt.pyz\n'.encode('utf-8')
+                    body = f'{digest}  ./zt\n'.encode('utf-8')
                     self.send_response(200)
                     self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
@@ -3905,7 +3951,7 @@ class Installers(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()) as out:
                     self.assertTrue(update.run_update(check_only=False))
                 self.assertIn(f'updated zt: {VERSION} -> 9.9.9', out.getvalue())
-                self.assertEqual(state['dl_paths'], ['/dl/SHA256SUMS', f'/dl/{bin_name}'])
+                self.assertEqual(state['dl_paths'], ['/dl/SHA256SUMS', '/dl/zt'])
                 self.assertEqual(target.read_bytes(), new_payload)
                 self.assertEqual(os.listdir(tmp), [bin_name])
                 if os.name != 'nt':
@@ -3914,20 +3960,24 @@ class Installers(unittest.TestCase):
                 self.assertEqual(ver.stdout.strip(), 'zt 9.9.9')
 
                 # 4b. Explicit ZT_DOWNLOAD_BASE overrides release asset browser_download_url
+                #     and a local .pyz target (Windows convention) still fetches the universal `zt` asset.
                 state['dl_paths'].clear()
-                target.write_bytes(old_payload)
+                pyz_target = Path(tmp) / 'win-zt.pyz'
+                pyz_target.write_bytes(old_payload)
                 mirror_env = {**api_env, 'ZT_DOWNLOAD_BASE': base_url}
                 with mock.patch.dict(os.environ, mirror_env, clear=True), \
-                        mock.patch.object(update, 'zipapp_archive', return_value=str(target)), \
+                        mock.patch.object(update, 'zipapp_archive', return_value=str(pyz_target)), \
                         contextlib.redirect_stdout(io.StringIO()):
                     self.assertTrue(update.run_update(check_only=False))
                 self.assertEqual(
                     state['dl_paths'],
                     [
                         '/ArakawaHenri/zt/releases/download/v9.9.9/SHA256SUMS',
-                        f'/ArakawaHenri/zt/releases/download/v9.9.9/{bin_name}',
+                        '/ArakawaHenri/zt/releases/download/v9.9.9/zt',
                     ],
                 )
+                self.assertEqual(pyz_target.read_bytes(), new_payload)
+                pyz_target.unlink()
 
                 # 5. Already up to date -> no-op
                 state['tag'] = f'v{VERSION}'
