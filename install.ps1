@@ -131,7 +131,21 @@ function Install-Zt {
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         $pyzDest = Join-Path $installDir 'zt.pyz'
         $cmdDest = Join-Path $installDir 'zt.cmd'
-        Copy-Item -Path $pyzTmp -Destination $pyzDest -Force
+        Get-ChildItem -Path $installDir -Filter 'zt.pyz.old*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue }
+        try {
+            Copy-Item -Path $pyzTmp -Destination $pyzDest -Force
+        } catch {
+            if (-not (Test-Path -LiteralPath $pyzDest)) { throw }
+            $pyzOld = Join-Path $installDir ("zt.pyz.old.$PID")
+            Move-Item -LiteralPath $pyzDest -Destination $pyzOld -Force
+            try {
+                Copy-Item -Path $pyzTmp -Destination $pyzDest -Force
+            } catch {
+                Move-Item -LiteralPath $pyzOld -Destination $pyzDest -Force -ErrorAction SilentlyContinue
+                throw
+            }
+        }
 
         $cmdBody = @'
 @echo off
@@ -173,7 +187,7 @@ exit /b %ERRORLEVEL%
 python3 "%ZT_PYZ%" %*
 exit /b %ERRORLEVEL%
 '@
-        [IO.File]::WriteAllText($cmdDest, $cmdBody.Replace("`n", "`r`n"), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($cmdDest, ($cmdBody -replace "`r?`n", "`r`n"), [Text.UTF8Encoding]::new($false))
 
         # 6. Add install directory to User PATH (and current session PATH).
         if ($env:ZT_NO_MODIFY_PATH -ne '1') {

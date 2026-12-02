@@ -517,7 +517,8 @@ def _random_verify_mac():
 def capture_identity_snapshot(engine, name):
     """Capture persisted machine-id, D-Bus ID, SMBIOS/DMI, MAC, and KasmVNC TLS cert digest."""
     proc = engine.exec_capture(
-        name, 'root', ['/usr/bin/python3', '-c', _IDENTITY_SNAPSHOT_CODE], timeout=30,
+        name, 'root', ['/usr/bin/python3', '-'],
+        stdin=_IDENTITY_SNAPSHOT_CODE.encode('utf-8'), timeout=30,
     )
     if proc.returncode != 0:
         return None

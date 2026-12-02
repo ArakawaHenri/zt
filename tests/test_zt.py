@@ -232,7 +232,7 @@ class SettingsAndCrossPlatform(unittest.TestCase):
         self.assertIsNone(config.windows_timezone_to_iana('Nonexistent Zone'))
 
         with mock.patch.object(config, '_is_windows', return_value=True), \
-                mock.patch.object(engine.shutil, 'which', side_effect=lambda c: '/usr/bin/docker' if c == 'docker' else None), \
+                mock.patch.object(engine.shutil, 'which', side_effect=lambda c: r'C:\shims\docker.cmd' if c == 'docker' else None), \
                 mock.patch.dict(
                     os.environ,
                     {'APPDATA': '/fake/roaming', 'LOCALAPPDATA': '/fake/local'},
@@ -241,7 +241,32 @@ class SettingsAndCrossPlatform(unittest.TestCase):
             self.assertEqual(config.config_file(), Path('/fake/roaming/zt/config'))
             self.assertEqual(config.cache_dir(), Path('/fake/local/zt/cache'))
             self.assertEqual(config.state_dir(), Path('/fake/local/zt/state'))
-            self.assertEqual(engine.resolve_engine()[0].cli, 'docker')
+            resolved = engine.resolve_engine()[0]
+            self.assertEqual(resolved.cli, 'docker')
+            with mock.patch.object(engine.os, 'name', 'nt'):
+                self.assertEqual(resolved._cli_bin(), r'C:\shims\docker.cmd')
+
+        # Active listener must never report free (catches Windows SO_REUSEADDR hijack).
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(1)
+            busy_port = srv.getsockname()[1]
+            self.assertFalse(cli._port_free(busy_port, '127.0.0.1'))
+
+        # Linux /etc/timezone fallback when /etc/localtime is a copied file, not a symlink.
+        orig_is_file = Path.is_file
+        orig_read_text = Path.read_text
+        with mock.patch.object(config.sys, 'platform', 'linux'), \
+                mock.patch.object(config.os.path, 'realpath', return_value='/etc/localtime'), \
+                mock.patch.object(
+                    Path, 'read_text',
+                    lambda p, *a, **kw: 'Asia/Shanghai\n' if p.as_posix() == '/etc/timezone' else orig_read_text(p, *a, **kw),
+                ), \
+                mock.patch.object(
+                    Path, 'is_file',
+                    lambda p: True if p.as_posix() == '/usr/share/zoneinfo/Asia/Shanghai' else orig_is_file(p),
+                ):
+            self.assertEqual(config.host_timezone(), 'Asia/Shanghai')
 
     def test_bypass_routes_go_to_trustagent_only(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
@@ -1201,12 +1226,9 @@ class MultiplexedBridge(unittest.TestCase):
 
                 async def _spawn_process(self):
                     self.spawns += 1
-                    return await asyncio.create_subprocess_exec(
-                        sys.executable, '-c', self._mux_source,
-                        '--profile', 'trustagent',
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
+                    return await bridge._spawn_mux_subprocess(
+                        [sys.executable, '-c', bridge._MUX_BOOTSTRAP, '--profile', 'trustagent'],
+                        self._mux_source,
                     )
 
             with tempfile.TemporaryDirectory() as tmp:
@@ -1291,12 +1313,12 @@ class MultiplexedBridge(unittest.TestCase):
             #    and reject disallowed CALLBACK_OPEN ports (REP=0x02), plus MAX_TCP_STREAMS cap.
             class RealUnmodifiedMuxTunnel(bridge.HostMuxTunnel):
                 async def _spawn_process(self):
-                    return await asyncio.create_subprocess_exec(
-                        sys.executable, '-c', resources.guest_script('mux'),
-                        '--profile', 'trustagent', '--callback-ports', '39301,6901',
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
+                    return await bridge._spawn_mux_subprocess(
+                        [
+                            sys.executable, '-c', bridge._MUX_BOOTSTRAP,
+                            '--profile', 'trustagent', '--callback-ports', '39301,6901',
+                        ],
+                        resources.guest_script('mux'),
                     )
 
             with tempfile.TemporaryDirectory() as tmp:
@@ -1425,12 +1447,12 @@ class MultiplexedBridge(unittest.TestCase):
 
                 class TestE2ETunnel(bridge.HostMuxTunnel):
                     async def _spawn_process(self):
-                        return await asyncio.create_subprocess_exec(
-                            sys.executable, '-c', resources.guest_script('mux'),
-                            '--profile', 'trustagent', '--callback-ports', '39301',
-                            stdin=asyncio.subprocess.PIPE,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
+                        return await bridge._spawn_mux_subprocess(
+                            [
+                                sys.executable, '-c', bridge._MUX_BOOTSTRAP,
+                                '--profile', 'trustagent', '--callback-ports', '39301',
+                            ],
+                            resources.guest_script('mux'),
                         )
 
                 with mock.patch.object(verify, 'STAND_IN', standin_port):
@@ -1486,12 +1508,12 @@ class MultiplexedBridge(unittest.TestCase):
 
                 class CallbackMuxTunnel(bridge.HostMuxTunnel):
                     async def _spawn_process(self):
-                        return await asyncio.create_subprocess_exec(
-                            sys.executable, '-c', custom_mux,
-                            '--profile', 'trustagent', '--callback-ports', f'{cb_port},{host_cb_port}',
-                            stdin=asyncio.subprocess.PIPE,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
+                        return await bridge._spawn_mux_subprocess(
+                            [
+                                sys.executable, '-c', bridge._MUX_BOOTSTRAP,
+                                '--profile', 'trustagent', '--callback-ports', f'{cb_port},{host_cb_port}',
+                            ],
+                            custom_mux,
                         )
 
                 with mock.patch.object(bridge, 'STATIC_CALLBACK_ALLOWLIST', frozenset((39301, 54631, 54530, cb_port, host_cb_port))):
@@ -2021,11 +2043,9 @@ class MultiplexedBridge(unittest.TestCase):
 
             class LocalMuxTunnel(bridge.HostMuxTunnel):
                 async def _spawn_process(self):
-                    return await asyncio.create_subprocess_exec(
-                        sys.executable, '-c', mux_code,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
+                    return await bridge._spawn_mux_subprocess(
+                        [sys.executable, '-c', bridge._MUX_BOOTSTRAP],
+                        mux_code,
                     )
 
             tunnel = LocalMuxTunnel(engine.AppleContainerEngine(), 'zt-hol', auth=None)
@@ -2146,11 +2166,9 @@ class MultiplexedBridge(unittest.TestCase):
 
                 async def _spawn_process(self):
                     self.spawns += 1
-                    return await asyncio.create_subprocess_exec(
-                        sys.executable, '-c', mux_code,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
+                    return await bridge._spawn_mux_subprocess(
+                        [sys.executable, '-c', bridge._MUX_BOOTSTRAP],
+                        mux_code,
                     )
 
             async def open_udp_assoc(port, auth=None, req_host='0.0.0.0', req_port=0):
@@ -2334,6 +2352,78 @@ class MultiplexedBridge(unittest.TestCase):
                 backend.close()
                 await backend.wait_closed()
                 await asyncio.sleep(0)
+
+        asyncio.run(scenario())
+
+    def test_mux_bootstrap_stays_under_win32_cmdline_limit_and_preserves_stdin_boundary(self):
+        tunnel = bridge.HostMuxTunnel(
+            engine.DockerEngine(), 'zt-trustagent', profile='trustagent',
+        )
+        cmd = tunnel._build_mux_command()
+        cmdline = subprocess.list2cmdline(cmd)
+        self.assertLess(len(cmdline), 4096)
+        self.assertNotIn('\n', cmdline)
+
+        # Pad script past 64 KiB (2x Win32's 32,767-char CreateProcessW limit and
+        # larger than guest/mux.py) and stream binary trailing data right behind it.
+        trailing = b'\x00\x1a\r\n' + guest_mux.encode_frame(0, guest_mux.PING)
+        payload_script = (
+            'import json, os, sys\n'
+            'if os.name == "nt":\n'
+            '    import msvcrt\n'
+            '    msvcrt.setmode(1, os.O_BINARY)\n'
+            f'need = {len(trailing)}\n'
+            'buf = bytearray()\n'
+            'while len(buf) < need:\n'
+            '    chunk = os.read(0, need - len(buf))\n'
+            '    if not chunk:\n'
+            '        break\n'
+            '    buf.extend(chunk)\n'
+            'out = json.dumps({"argv": sys.argv[1:], "tail": buf.hex()}).encode("ascii")\n'
+            'os.write(1, out)\n'
+            + ('# ' + 'x' * 78 + '\n') * 900
+        )
+        self.assertGreater(len(payload_script), 65536)
+
+        async def scenario():
+            proc = await bridge._spawn_mux_subprocess(
+                [
+                    sys.executable, '-c', bridge._MUX_BOOTSTRAP,
+                    '--profile', 'trustagent', '--callback-ports', '39301',
+                ],
+                payload_script,
+            )
+            try:
+                proc.stdin.write(trailing)
+                await proc.stdin.drain()
+                proc.stdin.close()
+                stdout = await asyncio.wait_for(proc.stdout.read(), timeout=10.0)
+                stderr = await asyncio.wait_for(proc.stderr.read(), timeout=5.0)
+                rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            self.assertEqual(rc, 0, stderr.decode(errors='replace'))
+            data = json.loads(stdout.decode('ascii'))
+            self.assertEqual(data['argv'], ['--profile', 'trustagent', '--callback-ports', '39301'])
+            self.assertEqual(bytes.fromhex(data['tail']), trailing)
+
+            # Hung child during bootstrap write must time out cleanly, reap the child,
+            # and surface ConnectionError with backoff from ensure_connected().
+            class HungSpawnTunnel(bridge.HostMuxTunnel):
+                async def _spawn_process(self):
+                    return await bridge._spawn_mux_subprocess(
+                        [sys.executable, '-c', 'import time; time.sleep(10)'],
+                        'x' * (512 * 1024),
+                        timeout=0.15,
+                    )
+
+            hung = HungSpawnTunnel(engine.DockerEngine(), 'zt-hung')
+            with self.assertRaises(ConnectionError):
+                await hung.ensure_connected()
+            self.assertGreater(hung._backoff, 0.0)
+            await hung.close()
 
         asyncio.run(scenario())
 
@@ -2950,9 +3040,27 @@ class Engines(unittest.TestCase):
         netstat_sample = (
             '  Proto  Local Address          Foreign Address        State           PID\n'
             '  TCP    127.0.0.1:16912        0.0.0.0:0              LISTENING       4321\n'
+            '  TCP    [::1]:16913            [::]:0                 LISTENING       5678\n'
         )
         self.assertEqual(engine._parse_windows_netstat(netstat_sample, 16912), '4321')
+        self.assertEqual(engine._parse_windows_netstat(netstat_sample, 16913), '5678')
         self.assertIsNone(engine._parse_windows_netstat(netstat_sample, 16911))
+
+        # Windows _host_listener queries `netstat -ano` (both IPv4 & IPv6) with errors='replace'.
+        win_calls = []
+
+        def fake_win_run(cmd, **kw):
+            win_calls.append((cmd, kw))
+            if 'netstat' in cmd[0]:
+                return subprocess.CompletedProcess(cmd, 0, netstat_sample, '')
+            return subprocess.CompletedProcess(cmd, 0, '"python.exe","5678","Console","1","12,000 K"\n', '')
+
+        with mock.patch.object(engine.os, 'name', 'nt'), \
+                mock.patch.object(engine.shutil, 'which', side_effect=lambda c: r'C:\Windows\System32\netstat.exe' if c == 'netstat' else None), \
+                mock.patch.object(engine.subprocess, 'run', side_effect=fake_win_run):
+            self.assertEqual(engine._host_listener(16913), 'held by python.exe (pid 5678)')
+        self.assertEqual(win_calls[0][0][1:], ['-ano'])
+        self.assertEqual(win_calls[0][1].get('errors'), 'replace')
 
 
 class EncapsulatedCLI(unittest.TestCase):
@@ -3978,6 +4086,34 @@ class Installers(unittest.TestCase):
                 )
                 self.assertEqual(pyz_target.read_bytes(), new_payload)
                 pyz_target.unlink()
+
+                # 4c. Windows in-use binary replacement renames target to unique .old.<pid>
+                #     even if an earlier .old backup is still locked in the same directory.
+                with tempfile.TemporaryDirectory() as win_tmp_dir:
+                    win_dir = Path(win_tmp_dir)
+                    win_target = win_dir / 'zt.pyz'
+                    win_tmp = win_dir / '.zt-update-new'
+                    stale_old = win_dir / 'zt.pyz.old'
+                    win_target.write_bytes(old_payload)
+                    win_tmp.write_bytes(new_payload)
+                    stale_old.write_bytes(b'locked-previous')
+                    real_replace = os.replace
+                    replace_calls = [0]
+
+                    def flaky_win_replace(src, dst):
+                        replace_calls[0] += 1
+                        if replace_calls[0] == 1:
+                            raise PermissionError('in use by running zt bridge')
+                        return real_replace(src, dst)
+
+                    with mock.patch.object(update.os, 'name', 'nt'), \
+                            mock.patch.object(update.os, 'replace', side_effect=flaky_win_replace):
+                        update._replace_binary(win_tmp, win_target)
+                    self.assertEqual(win_target.read_bytes(), new_payload)
+                    self.assertEqual(
+                        (win_dir / f'zt.pyz.old.{os.getpid()}').read_bytes(),
+                        old_payload,
+                    )
 
                 # 5. Already up to date -> no-op
                 state['tag'] = f'v{VERSION}'

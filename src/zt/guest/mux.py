@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Minimal stdlib asyncio TCP + UDP + Callback multiplexer for the zt SOCKS5 bridge (proto v3).
 
-Runs standalone inside the container as `nobody` via `python3 -c <source> [--profile P]
-[--callback-ports p1,p2]` over a single persistent `exec -i` pipe. Stdlib ONLY.
+Runs standalone inside the container as `nobody` over a single persistent `exec -i` pipe
+(bootstrapped from a length-prefixed stdin frame, then speaking framed binary mux I/O).
+Stdlib ONLY.
 
 Key capabilities (BRIDGE_PROTO = 3):
 - Native SOCKS5 TCP `CONNECT` (`TCP_OPEN` -> `OPEN_OK` / `OPEN_ERR`), eliminating `microsocks`

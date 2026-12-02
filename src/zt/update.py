@@ -161,13 +161,14 @@ def _permission_hint(path):
 def _replace_binary(tmp, target):
     """Atomically replace `target` with `tmp` (handling Windows in-use rename fallback)."""
     if os.name == 'nt':
-        old = target.with_name(target.name + '.old')
-        with contextlib.suppress(OSError):
-            old.unlink()
+        for stale in target.parent.glob(f'{target.name}.old*'):
+            with contextlib.suppress(OSError):
+                stale.unlink()
         try:
             os.replace(tmp, target)
             return
         except PermissionError:
+            old = target.with_name(f'{target.name}.old.{os.getpid()}')
             try:
                 os.replace(target, old)
             except OSError as err:
@@ -248,7 +249,8 @@ def run_update(check_only=False):
         try:
             probe = subprocess.run(
                 [sys.executable, str(tmp), '--version'],
-                capture_output=True, text=True, check=False, timeout=15,
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                check=False, timeout=15,
             )
         except (OSError, subprocess.TimeoutExpired) as err:
             die(f'downloaded {asset_name} failed self-check: {err}')

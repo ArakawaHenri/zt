@@ -600,6 +600,24 @@ def _check_macos_host_prechecks(engine, arch, check):
     _check_macos_cross_arch(arch, check)
 
 
+def _port_free(port, host='127.0.0.1'):
+    with socket.socket() as probe:
+        if os.name == 'nt':
+            exclusive = getattr(socket, 'SO_EXCLUSIVEADDRUSE', None)
+            if exclusive is not None:
+                try:
+                    probe.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                except OSError:
+                    pass
+        else:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
 def cmd_doctor(args):
     arch = target_arch()
     engine = make_engine()
@@ -612,13 +630,7 @@ def cmd_doctor(args):
         say(f'{"OK  " if good else "FAIL"} {name:<22}{detail}')
 
     def port_free(port, host=None):
-        with socket.socket() as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                probe.bind((host or bind_host, port))
-                return True
-            except OSError:
-                return False
+        return _port_free(port, host or bind_host)
 
     present = engine.is_installed()
     cli_path = shutil.which(engine.cli) or 'not found'

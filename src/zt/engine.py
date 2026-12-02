@@ -222,7 +222,7 @@ def _windows_process_name(pid):
     try:
         proc = subprocess.run(
             ['tasklist', '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'],
-            capture_output=True, text=True, check=False, timeout=5,
+            capture_output=True, text=True, errors='replace', check=False, timeout=5,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             rows = list(csv.reader(io.StringIO(proc.stdout.strip())))
@@ -234,7 +234,7 @@ def _windows_process_name(pid):
 
 
 def _parse_windows_netstat(output, port):
-    """Return PID listening on TCP `port` from `netstat -ano -p tcp`, or None."""
+    """Return PID listening on TCP `port` (IPv4 or IPv6) from `netstat -ano`, or None."""
     suffix = f':{port}'
     for line in output.splitlines():
         parts = line.split()
@@ -251,8 +251,8 @@ def _host_listener(port):
         if netstat:
             try:
                 proc = subprocess.run(
-                    [netstat, '-ano', '-p', 'tcp'],
-                    capture_output=True, text=True, check=False, timeout=10,
+                    [netstat, '-ano'],
+                    capture_output=True, text=True, errors='replace', check=False, timeout=10,
                 )
                 pid = _parse_windows_netstat(proc.stdout, port)
                 if pid:
@@ -266,12 +266,12 @@ def _host_listener(port):
         try:
             proc = subprocess.run(
                 [lsof, '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-Fpc'],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, errors='replace', check=False, timeout=5,
             )
             fields = {line[0]: line[1:] for line in proc.stdout.splitlines() if line}
             if fields:
                 return f"held by {fields.get('c', 'a process')} (pid {fields.get('p', '?')})"
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
     ss = shutil.which('ss')
@@ -279,13 +279,13 @@ def _host_listener(port):
         try:
             proc = subprocess.run(
                 [ss, '-H', '-tlnp', f'sport = :{port}'],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, errors='replace', check=False, timeout=5,
             )
             for line in proc.stdout.splitlines():
                 match = re.search(r'users:\(\("([^"]+)",pid=(\d+)', line)
                 if match:
                     return f'held by {match.group(1)} (pid {match.group(2)})'
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     return None
 
@@ -318,15 +318,23 @@ class Engine:
     def net_mode_for(self, accept='local'):
         return 'subnet' if self.is_rootless_podman else 'gateway'
 
+    def _cli_bin(self):
+        """Executable path for subprocess calls (resolves .cmd/.bat shims via PATHEXT on Windows)."""
+        if os.name == 'nt':
+            return shutil.which(self.cli) or self.cli
+        return self.cli
+
     def run_cli(self, *args, quiet=False, check=True, timeout=None, env=None, retry=True):
+        cli_bin = self._cli_bin()
         if quiet:
             call = lambda: subprocess.run(
-                [self.cli, *args],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
+                [cli_bin, *args],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=timeout, env=env,
             )
         else:
-            call = lambda: passed_through(self.cli, args, timeout=timeout, env=env)
+            call = lambda: passed_through(cli_bin, args, timeout=timeout, env=env)
         proc = tried(call) if retry else call()
         if check and proc.returncode:
             detail = _error_summary(proc.stderr, proc.stdout)
@@ -337,17 +345,18 @@ class Engine:
         return proc
 
     def exec_capture(self, name, user, command, stdin=None, timeout=120):
+        cli_bin = self._cli_bin()
         if stdin is None:
             def call():
                 return subprocess.run(
-                    [self.cli, 'exec', '--user', user, name, *command],
+                    [cli_bin, 'exec', '--user', user, name, *command],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                    errors='replace', timeout=timeout,
+                    encoding='utf-8', errors='replace', timeout=timeout,
                 )
         else:
             def call():
                 return subprocess.run(
-                    [self.cli, 'exec', '--interactive', '--user', user, name, *command],
+                    [cli_bin, 'exec', '--interactive', '--user', user, name, *command],
                     input=stdin, capture_output=True, timeout=timeout,
                 )
         return tried(call)

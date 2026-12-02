@@ -1,5 +1,6 @@
 """Multiplexed persistent SOCKS5 bridge (proto v3: native TCP + UDP + SSO callbacks + VNC guard)."""
 import asyncio
+import base64
 import collections
 import contextlib
 import csv
@@ -11,6 +12,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -374,7 +376,7 @@ def _pid_is_bridge_windows(pid, profile):
                     ps_bin, '-NoProfile', '-NonInteractive', '-Command',
                     f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
                 ],
-                capture_output=True, text=True, check=False, timeout=5,
+                capture_output=True, text=True, errors='replace', check=False, timeout=5,
             )
             if proc.returncode == 0:
                 tokens = proc.stdout.strip().split()
@@ -389,7 +391,7 @@ def _pid_is_bridge_windows(pid, profile):
         try:
             proc = subprocess.run(
                 [tasklist, '/FI', f'PID eq {int(pid)}', '/FO', 'CSV', '/NH'],
-                capture_output=True, text=True, check=False, timeout=5,
+                capture_output=True, text=True, errors='replace', check=False, timeout=5,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 rows = list(csv.reader(io.StringIO(proc.stdout.strip())))
@@ -417,7 +419,7 @@ def _pid_is_bridge(pid, profile):
     try:
         proc = subprocess.run(
             [ps, '-ww', '-p', str(pid), '-o', 'command='],
-            capture_output=True, text=True, check=False, timeout=5,
+            capture_output=True, text=True, errors='replace', check=False, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -529,6 +531,7 @@ def bridge_start(engine, profile, mode=None, wait_seconds=45.0):
     child_env = dict(base_env if base_env is not None else os.environ)
     child_env['ZT_ENGINE'] = engine.cli
     child_env['ZT_ACCEPT'] = mode
+    child_env.setdefault('PYTHONIOENCODING', 'utf-8:replace')
     if password:
         child_env['ZT_VNC_PW'] = password
     else:
@@ -743,7 +746,8 @@ async def _start_dual_stack_servers(handler, bind_host, port):
     v6_sock = None
     try:
         v6_sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        v6_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != 'nt':
+            v6_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         v6_sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         v6_sock.bind((v6_host, port))
         v6_sock.setblocking(False)
@@ -796,8 +800,76 @@ class _HostUDPProtocol(asyncio.DatagramProtocol):
         pass
 
 
+# Minimal single-line ASCII bootstrapper passed via `python3 -c` (~640 chars, well
+# under Win32 CreateProcessW's 32,767-char limit regardless of guest/mux.py size).
+# Uses raw unbuffered os.read(0, ...) so it stops at the exact byte boundary before
+# the first framed PING arrives on fd 0.
+_MUX_BOOTSTRAP_SRC = (
+    'import os, struct\n'
+    'def _go():\n'
+    '    if os.name == "nt":\n'
+    '        import msvcrt\n'
+    '        msvcrt.setmode(0, os.O_BINARY)\n'
+    '    def rx(n):\n'
+    '        buf = bytearray()\n'
+    '        while len(buf) < n:\n'
+    '            c = os.read(0, n - len(buf))\n'
+    '            if not c:\n'
+    '                raise SystemExit(1)\n'
+    '            buf.extend(c)\n'
+    '        return bytes(buf)\n'
+    '    return compile(rx(struct.unpack(">I", rx(4))[0]), "<zt-mux>", "exec")\n'
+    'exec(_go(), {"__name__": "__main__"})\n'
+)
+_MUX_BOOTSTRAP = (
+    "import base64;exec(base64.b64decode('"
+    + base64.b64encode(_MUX_BOOTSTRAP_SRC.encode('ascii')).decode('ascii')
+    + "'))"
+)
+
+
+async def _spawn_mux_subprocess(cmd, mux_source, timeout=PIPE_WRITE_TIMEOUT, log_name=''):
+    """Spawn a GuestMux subprocess running `_MUX_BOOTSTRAP` and stream source over stdin."""
+    source_bytes = mux_source.encode('utf-8') if isinstance(mux_source, str) else bytes(mux_source)
+    framed = struct.pack('>I', len(source_bytes)) + source_bytes
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        proc.stdin.write(framed)
+        await asyncio.wait_for(proc.stdin.drain(), timeout=timeout)
+    except BaseException as exc:
+        with contextlib.suppress(OSError):
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                proc.stdin.close()
+        if isinstance(exc, (asyncio.TimeoutError, asyncio.CancelledError)) and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        if not isinstance(exc, asyncio.CancelledError) and proc.stderr is not None and log_name:
+            with contextlib.suppress(OSError, asyncio.TimeoutError):
+                err = await asyncio.wait_for(proc.stderr.read(4096), timeout=0.5)
+                for line in err.decode(errors='replace').splitlines():
+                    text = line.strip()
+                    if text:
+                        warn(f'bridge({log_name}): {text}')
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        with contextlib.suppress(ProcessLookupError, OSError, asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.at_eof():
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(stream.read(), timeout=0.5)
+        raise
+    return proc
+
+
 class HostMuxTunnel:
-    """Single persistent `CLI exec ... python3 -c <mux>` tunnel multiplexing TCP + UDP + callbacks."""
+    """Single persistent `CLI exec -i ... python3` tunnel multiplexing TCP + UDP + callbacks."""
 
     def __init__(
         self,
@@ -872,20 +944,24 @@ class HostMuxTunnel:
                 return sid
         raise RuntimeError('exhausted stream ids')
 
-    async def _spawn_process(self):
+    def _build_mux_command(self):
+        cli_bin = self.engine._cli_bin() if hasattr(self.engine, '_cli_bin') else self.engine.cli
         cmd = [
-            self.engine.cli, 'exec', '--interactive', '--user', 'nobody', self.name,
-            '/usr/bin/python3', '-c', self._mux_source,
+            cli_bin, 'exec', '--interactive', '--user', 'nobody', self.name,
+            '/usr/bin/python3', '-c', _MUX_BOOTSTRAP,
         ]
         if self.profile:
             cmd += ['--profile', self.profile]
         if self.callback_ports:
             cmd += ['--callback-ports', ','.join(str(p) for p in self.callback_ports)]
-        return await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return cmd
+
+    async def _spawn_process(self):
+        return await _spawn_mux_subprocess(
+            self._build_mux_command(),
+            self._mux_source,
+            timeout=PIPE_WRITE_TIMEOUT,
+            log_name=self.name,
         )
 
     async def _reap_process(self, proc, force=False):
@@ -964,7 +1040,12 @@ class HostMuxTunnel:
             now = time.monotonic()
             if now < self._next_connect_after:
                 raise ConnectionError('mux reconnect backing off')
-            proc = await self._spawn_process()
+            try:
+                proc = await self._spawn_process()
+            except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
+                self._backoff = min(2.0, self._backoff * 2.0 if self._backoff else 0.25)
+                self._next_connect_after = time.monotonic() + self._backoff
+                raise ConnectionError(f'failed to start guest mux: {exc}') from exc
             self._process = proc
             self._active_procs.add(proc)
             stderr_task = asyncio.create_task(self._drain_stderr(proc))

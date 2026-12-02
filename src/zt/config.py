@@ -467,7 +467,8 @@ def host_timezone():
     if sys.platform == 'win32':
         try:
             proc = subprocess.run(
-                ['tzutil', '/g'], capture_output=True, text=True, check=False, timeout=5,
+                ['tzutil', '/g'], capture_output=True, text=True, errors='replace',
+                check=False, timeout=5,
             )
             if proc.returncode == 0:
                 return windows_timezone_to_iana(proc.stdout)
@@ -477,6 +478,17 @@ def host_timezone():
     zone = zone_from_realpath(os.path.realpath('/etc/localtime'))
     if zone and Path('/usr/share/zoneinfo', zone).is_file():
         return zone
+    try:
+        etc_tz = Path('/etc/timezone').read_text(encoding='utf-8').strip()
+    except OSError:
+        etc_tz = ''
+    if (
+        etc_tz
+        and not etc_tz.startswith('/')
+        and '..' not in etc_tz.split('/')
+        and Path('/usr/share/zoneinfo', etc_tz).is_file()
+    ):
+        return etc_tz
     return None
 
 
